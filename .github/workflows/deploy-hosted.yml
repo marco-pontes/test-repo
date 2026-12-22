@@ -1,0 +1,61 @@
+# The hosted-runner proof's workflow (plan 03.6-011, D-44, D-133). Copied by the owner into the
+# throwaway repository as .github/workflows/deploy-hosted.yml and run by hand from the Actions
+# tab on `main` (workflow_dispatch only; it never runs on a push). On a GitHub-hosted runner it
+# builds the lab's federated image (a small static server plus 256 MiB of fresh random bytes, the
+# image of fixtures/federated-image/Dockerfile) into an OCI layout directory, then calls
+# `vivid-cloud-io/deploy-action`, which exchanges the job's ID tokens, signs, pushes the layout
+# through the registry push gate and deploys, with no stored credential.
+#
+# BEFORE THE FIRST RUN the owner replaces the placeholder token after the `@` of the `uses:` line
+# with the release commit SHA that scripts/vivid_cloud_publish_deploy_action.sh printed (a tenant
+# pins a commit, never a tag), and sets the repository variables VIVID_PROJECT_ID and
+# VIVID_SERVICE_ID.
+#
+# What this file never does: hold a secret, ask for a permission beyond `id-token: write`, upload
+# an artifact, check anything out, interpolate an expression into a `run:` script or trace the
+# shell. The context files are written with printf, never a here-document. The builder is the
+# BuildKit image of specs/stack.md section 8, by digest.
+# tests/repo/test_github_federation_workflows.py holds all of it.
+name: deploy-hosted
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: vivid-lab
+    steps:
+      - name: Write the build context
+        run: |
+          set -euo pipefail
+          context="$RUNNER_TEMP/context"
+          mkdir -p "$context"
+          printf '%s\n' \
+            'FROM python@sha256:51dafde81dbdb6ebde285137a295cf18a47ca95234fe388a343719cb97305b3d' \
+            'RUN mkdir -p /srv/www && echo ok > /srv/www/index.html' \
+            'ARG PAYLOAD_MIB=256' \
+            'ARG PAYLOAD_NONCE' \
+            'RUN : "${PAYLOAD_NONCE:?the workflow passes a fresh PAYLOAD_NONCE}" && mkdir -p /srv/payload && head -c "$((PAYLOAD_MIB * 1048576))" /dev/urandom > /srv/payload/fresh.bin' \
+            'USER 65534:65534' \
+            'WORKDIR /srv/www' \
+            'EXPOSE 8080' \
+            'CMD ["python", "-m", "http.server", "8080", "--bind", "0.0.0.0", "--directory", "/srv/www"]' \
+            > "$context/Dockerfile"
+      - name: Create the pinned BuildKit builder
+        run: |
+          set -euo pipefail
+          docker buildx create --name vivid-hosted --driver docker-container --driver-opt image=moby/buildkit@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe --use
+      - name: Build the image into an OCI layout
+        run: |
+          set -euo pipefail
+          nonce="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$(cat /proc/sys/kernel/random/uuid)"
+          docker buildx build --builder vivid-hosted --platform linux/amd64 --provenance=false --sbom=false --build-arg PAYLOAD_MIB=256 --build-arg "PAYLOAD_NONCE=$nonce" --output type=oci,dest="$RUNNER_TEMP/image",tar=false "$RUNNER_TEMP/context"
+      - uses: vivid-cloud-io/deploy-action@74f1b9cb3302a7fffd8748d232438b2f4f5bb4ef # v0.1.0
+        with:
+          project: ${{ vars.VIVID_PROJECT_ID }}
+          service: ${{ vars.VIVID_SERVICE_ID }}
+          image: ${{ runner.temp }}/image
